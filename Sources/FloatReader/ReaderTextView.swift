@@ -19,10 +19,7 @@ struct ReaderTextView: NSViewRepresentable {
         scrollView.contentView = clipView
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .overlay
+        enforceScrollerPolicy(on: scrollView)
         scrollView.verticalScrollElasticity = .automatic
         scrollView.contentView.postsBoundsChangedNotifications = true
         scrollView.wantsLayer = true
@@ -86,6 +83,7 @@ struct ReaderTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        enforceScrollerPolicy(on: scrollView)
         guard let textView = scrollView.documentView as? PagingTextView else { return }
 
         let coordinator = context.coordinator
@@ -134,6 +132,15 @@ struct ReaderTextView: NSViewRepresentable {
         )
         coordinator.pendingProgressUpdate?.cancel()
         coordinator.pendingScroll?.cancel()
+    }
+
+    private func enforceScrollerPolicy(on scrollView: NSScrollView) {
+        // The footer already exposes reading progress and page navigation. Do
+        // not create native scrollers: AppKit can reveal an overlay scroller
+        // when the user session becomes active after unlocking the Mac, which
+        // leaves unwanted chrome over a fully transparent reading surface.
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = false
     }
 
     private func applyTextAndStyle(to textView: NSTextView) {

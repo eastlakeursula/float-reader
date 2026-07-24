@@ -4,13 +4,15 @@ import SwiftUI
 struct ReaderTextView: NSViewRepresentable {
     let text: String
     @Binding var progress: Double
+    @Binding var characterOffset: Int
     let fontSize: Double
     let lineSpacing: Double
     let horizontalPadding: Double
     let pageCommand: ReaderPageCommand?
+    let jumpCommand: ReaderJumpCommand?
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(progress: $progress)
+        Coordinator(progress: $progress, characterOffset: $characterOffset)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -88,6 +90,7 @@ struct ReaderTextView: NSViewRepresentable {
 
         let coordinator = context.coordinator
         coordinator.progress = $progress
+        coordinator.characterOffset = $characterOffset
 
         let textChanged = coordinator.lastText != text
         let styleChanged = coordinator.lastFontSize != fontSize
@@ -95,6 +98,9 @@ struct ReaderTextView: NSViewRepresentable {
             || coordinator.lastHorizontalPadding != horizontalPadding
 
         if textChanged || styleChanged {
+            let characterOffsetToRestore = textChanged
+                ? characterOffset
+                : coordinator.visibleCharacterOffset()
             let progressToRestore = textChanged ? progress : coordinator.normalizedProgress()
 
             coordinator.isApplyingScroll = true
@@ -107,13 +113,10 @@ struct ReaderTextView: NSViewRepresentable {
             coordinator.lastFontSize = fontSize
             coordinator.lastLineSpacing = lineSpacing
             coordinator.lastHorizontalPadding = horizontalPadding
-            coordinator.scheduleScroll(to: progressToRestore)
-        } else {
-            let visibleProgress = coordinator.normalizedProgress()
-            let cameFromScrollView = abs(progress - coordinator.lastReportedProgress) < 0.001
-            if !cameFromScrollView, abs(progress - visibleProgress) > 0.01 {
-                coordinator.scheduleScroll(to: progress)
-            }
+            coordinator.scheduleRestore(
+                characterOffset: characterOffsetToRestore,
+                fallbackProgress: progressToRestore
+            )
         }
 
         if let command = pageCommand, command.id != coordinator.lastPageCommandID {
@@ -121,6 +124,14 @@ struct ReaderTextView: NSViewRepresentable {
             DispatchQueue.main.async { [weak coordinator] in
                 coordinator?.performPage(command.direction)
             }
+        }
+
+        if let command = jumpCommand, command.id != coordinator.lastJumpCommandID {
+            coordinator.lastJumpCommandID = command.id
+            coordinator.scheduleRestore(
+                characterOffset: command.characterOffset,
+                fallbackProgress: command.fallbackProgress
+            )
         }
     }
 
@@ -132,6 +143,7 @@ struct ReaderTextView: NSViewRepresentable {
         )
         coordinator.pendingProgressUpdate?.cancel()
         coordinator.pendingScroll?.cancel()
+        coordinator.scrollRequestID = nil
     }
 
     private func enforceScrollerPolicy(on scrollView: NSScrollView) {
@@ -191,6 +203,7 @@ struct ReaderTextView: NSViewRepresentable {
 
     final class Coordinator: NSObject {
         var progress: Binding<Double>
+        var characterOffset: Binding<Int>
         weak var textView: PagingTextView?
         weak var scrollView: NSScrollView?
 
@@ -199,13 +212,18 @@ struct ReaderTextView: NSViewRepresentable {
         var lastLineSpacing: Double?
         var lastHorizontalPadding: Double?
         var lastPageCommandID: UUID?
+        var lastJumpCommandID: UUID?
         var lastReportedProgress = -1.0
+        var lastReportedCharacterOffset = -1
         var isApplyingScroll = false
+        var isRestoringPosition = true
         var pendingProgressUpdate: DispatchWorkItem?
         var pendingScroll: DispatchWorkItem?
+        var scrollRequestID: UUID?
 
-        init(progress: Binding<Double>) {
+        init(progress: Binding<Double>, characterOffset: Binding<Int>) {
             self.progress = progress
+            self.characterOffset = characterOffset
         }
 
         func attach(textView: PagingTextView, scrollView: NSScrollView) {
@@ -227,16 +245,25 @@ struct ReaderTextView: NSViewRepresentable {
                 scrollView.contentView.displayIfNeeded()
             }
 
-            guard !isApplyingScroll else { return }
+            guard !isApplyingScroll, !isRestoringPosition else { return }
 
             let newProgress = normalizedProgress()
+            let newCharacterOffset = visibleCharacterOffset()
             lastReportedProgress = newProgress
+            lastReportedCharacterOffset = newCharacterOffset
             pendingProgressUpdate?.cancel()
 
             let workItem = DispatchWorkItem { [weak self] in
-                guard let self else { return }
+                guard
+                    let self,
+                    !self.isRestoringPosition,
+                    !self.isApplyingScroll
+                else { return }
                 if abs(self.progress.wrappedValue - newProgress) > 0.0005 {
                     self.progress.wrappedValue = newProgress
+                }
+                if self.characterOffset.wrappedValue != newCharacterOffset {
+                    self.characterOffset.wrappedValue = newCharacterOffset
                 }
             }
             pendingProgressUpdate = workItem
@@ -252,35 +279,149 @@ struct ReaderTextView: NSViewRepresentable {
             return min(max(scrollView.contentView.bounds.minY / maximumOffset, 0), 1)
         }
 
-        func scheduleScroll(to requestedProgress: Double) {
+        func visibleCharacterOffset() -> Int {
+            guard
+                let scrollView,
+                let textView,
+                let layoutManager = textView.layoutManager,
+                let textContainer = textView.textContainer,
+                layoutManager.numberOfGlyphs > 0
+            else { return 0 }
+
+            layoutManager.ensureLayout(for: textContainer)
+            let visibleRect = textView.convert(
+                scrollView.contentView.bounds,
+                from: scrollView.contentView
+            )
+            let containerOrigin = textView.textContainerOrigin
+            let point = NSPoint(
+                x: 1,
+                y: max(visibleRect.minY - containerOrigin.y + 1, 0)
+            )
+            let glyphIndex = min(
+                layoutManager.glyphIndex(
+                    for: point,
+                    in: textContainer,
+                    fractionOfDistanceThroughGlyph: nil
+                ),
+                max(layoutManager.numberOfGlyphs - 1, 0)
+            )
+            return min(
+                layoutManager.characterIndexForGlyph(at: glyphIndex),
+                textView.textStorage?.length ?? 0
+            )
+        }
+
+        func scheduleRestore(characterOffset requestedOffset: Int, fallbackProgress: Double) {
+            pendingProgressUpdate?.cancel()
             pendingScroll?.cancel()
-            let targetProgress = min(max(requestedProgress, 0), 1)
+            let requestID = UUID()
+            scrollRequestID = requestID
+            isRestoringPosition = true
+            let targetOffset = max(requestedOffset, 0)
+            let targetProgress = min(max(fallbackProgress, 0), 1)
             let workItem = DispatchWorkItem { [weak self] in
-                self?.scroll(to: targetProgress)
+                self?.restore(
+                    characterOffset: targetOffset,
+                    fallbackProgress: targetProgress,
+                    requestID: requestID,
+                    attemptsRemaining: 5
+                )
             }
             pendingScroll = workItem
             DispatchQueue.main.async(execute: workItem)
         }
 
-        func scroll(to targetProgress: Double) {
-            guard let scrollView else { return }
+        private func restore(
+            characterOffset targetOffset: Int,
+            fallbackProgress: Double,
+            requestID: UUID,
+            attemptsRemaining: Int
+        ) {
+            guard scrollRequestID == requestID, let scrollView, let textView else { return }
 
-            textView?.layoutManager?.ensureLayout(for: textView?.textContainer ?? NSTextContainer())
-            scrollView.documentView?.layoutSubtreeIfNeeded()
+            scrollView.layoutSubtreeIfNeeded()
+            (scrollView.contentView as? TransparentReaderClipView)?
+                .synchronizeDocumentLayout()
+
+            if let textContainer = textView.textContainer {
+                textView.layoutManager?.ensureLayout(for: textContainer)
+            }
+            textView.layoutSubtreeIfNeeded()
 
             let viewportHeight = scrollView.contentView.bounds.height
-            let documentHeight = scrollView.documentView?.bounds.height ?? 0
+            let documentHeight = textView.bounds.height
             let maximumOffset = max(documentHeight - viewportHeight, 0)
-            let targetY = maximumOffset * min(max(targetProgress, 0), 1)
+            let hasUsableViewport = scrollView.contentView.bounds.width > 8
+                && viewportHeight > 8
+            let requiresScrollableTarget = targetOffset > 0 || fallbackProgress > 0.0005
+            let needsAnotherLayoutPass = !hasUsableViewport
+                || (requiresScrollableTarget
+                    && maximumOffset <= 0
+                    && (textView.textStorage?.length ?? 0) > 400)
+
+            if needsAnotherLayoutPass, attemptsRemaining > 0 {
+                let workItem = DispatchWorkItem { [weak self] in
+                    self?.restore(
+                        characterOffset: targetOffset,
+                        fallbackProgress: fallbackProgress,
+                        requestID: requestID,
+                        attemptsRemaining: attemptsRemaining - 1
+                    )
+                }
+                pendingScroll = workItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: workItem)
+                return
+            }
+
+            let targetY: CGFloat
+            if targetOffset > 0 || fallbackProgress <= 0.0005 {
+                targetY = yPosition(forCharacterOffset: targetOffset)
+            } else {
+                // Existing installs only stored a percentage. Keep it as a
+                // migration fallback until the first exact character location
+                // has been reported and persisted.
+                targetY = maximumOffset * fallbackProgress
+            }
 
             isApplyingScroll = true
             scrollView.contentView.scroll(
-                to: NSPoint(x: scrollView.contentView.bounds.minX, y: targetY)
+                to: NSPoint(
+                    x: scrollView.contentView.bounds.minX,
+                    y: min(max(targetY, 0), maximumOffset)
+                )
             )
             scrollView.reflectScrolledClipView(scrollView.contentView)
             isApplyingScroll = false
+            isRestoringPosition = false
+            scrollRequestID = nil
 
-            reportCurrentProgress()
+            reportCurrentLocation()
+        }
+
+        private func yPosition(forCharacterOffset requestedOffset: Int) -> CGFloat {
+            guard
+                let textView,
+                let layoutManager = textView.layoutManager,
+                textView.textContainer != nil,
+                layoutManager.numberOfGlyphs > 0
+            else { return 0 }
+
+            let textLength = textView.textStorage?.length ?? 0
+            guard textLength > 0 else { return 0 }
+            let characterIndex = min(max(requestedOffset, 0), textLength - 1)
+            layoutManager.ensureLayout(
+                forCharacterRange: NSRange(location: characterIndex, length: 1)
+            )
+            let glyphIndex = min(
+                layoutManager.glyphIndexForCharacter(at: characterIndex),
+                layoutManager.numberOfGlyphs - 1
+            )
+            let lineRect = layoutManager.lineFragmentRect(
+                forGlyphAt: glyphIndex,
+                effectiveRange: nil
+            )
+            return lineRect.minY + textView.textContainerOrigin.y
         }
 
         func performPage(_ direction: ReaderPageDirection) {
@@ -305,14 +446,19 @@ struct ReaderTextView: NSViewRepresentable {
             scrollView.reflectScrolledClipView(scrollView.contentView)
             isApplyingScroll = false
 
-            reportCurrentProgress()
+            reportCurrentLocation()
         }
 
-        private func reportCurrentProgress() {
+        private func reportCurrentLocation() {
             let newProgress = normalizedProgress()
+            let newCharacterOffset = visibleCharacterOffset()
             lastReportedProgress = newProgress
+            lastReportedCharacterOffset = newCharacterOffset
             if abs(progress.wrappedValue - newProgress) > 0.0005 {
                 progress.wrappedValue = newProgress
+            }
+            if characterOffset.wrappedValue != newCharacterOffset {
+                characterOffset.wrappedValue = newCharacterOffset
             }
         }
     }
@@ -338,10 +484,7 @@ final class TransparentReaderClipView: NSClipView {
         guard force || widthChanged || heightChanged else { return }
         lastViewportSize = viewportSize
 
-        let oldMaximumOffset = max(textView.frame.height - viewportSize.height, 0)
-        let oldProgress = oldMaximumOffset > 0
-            ? min(max(bounds.minY / oldMaximumOffset, 0), 1)
-            : 0
+        let oldCharacterOffset = visibleCharacterOffset(in: textView)
 
         let targetWidth = max(viewportSize.width, 1)
         var documentSize = textView.frame.size
@@ -356,7 +499,7 @@ final class TransparentReaderClipView: NSClipView {
                 height: CGFloat.greatestFiniteMagnitude
             )
 
-            if widthChanged || force {
+            if widthChanged {
                 let fullRange = NSRange(location: 0, length: textView.textStorage?.length ?? 0)
                 layoutManager.invalidateLayout(forCharacterRange: fullRange, actualCharacterRange: nil)
             }
@@ -372,10 +515,60 @@ final class TransparentReaderClipView: NSClipView {
         super.scroll(
             to: NSPoint(
                 x: 0,
-                y: min(max(oldProgress * newMaximumOffset, 0), newMaximumOffset)
+                y: min(
+                    max(yPosition(for: oldCharacterOffset, in: textView), 0),
+                    newMaximumOffset
+                )
             )
         )
         textView.setNeedsDisplay(textView.visibleRect.insetBy(dx: -2, dy: -2))
+    }
+
+    private func visibleCharacterOffset(in textView: NSTextView) -> Int {
+        guard
+            let layoutManager = textView.layoutManager,
+            let textContainer = textView.textContainer,
+            layoutManager.numberOfGlyphs > 0
+        else { return 0 }
+
+        layoutManager.ensureLayout(for: textContainer)
+        let visibleRect = textView.convert(bounds, from: self)
+        let point = NSPoint(
+            x: 1,
+            y: max(visibleRect.minY - textView.textContainerOrigin.y + 1, 0)
+        )
+        let glyphIndex = min(
+            layoutManager.glyphIndex(
+                for: point,
+                in: textContainer,
+                fractionOfDistanceThroughGlyph: nil
+            ),
+            layoutManager.numberOfGlyphs - 1
+        )
+        return layoutManager.characterIndexForGlyph(at: glyphIndex)
+    }
+
+    private func yPosition(for characterOffset: Int, in textView: NSTextView) -> CGFloat {
+        guard
+            let layoutManager = textView.layoutManager,
+            layoutManager.numberOfGlyphs > 0
+        else { return 0 }
+
+        let textLength = textView.textStorage?.length ?? 0
+        guard textLength > 0 else { return 0 }
+        let characterIndex = min(max(characterOffset, 0), textLength - 1)
+        layoutManager.ensureLayout(
+            forCharacterRange: NSRange(location: characterIndex, length: 1)
+        )
+        let glyphIndex = min(
+            layoutManager.glyphIndexForCharacter(at: characterIndex),
+            layoutManager.numberOfGlyphs - 1
+        )
+        let lineRect = layoutManager.lineFragmentRect(
+            forGlyphAt: glyphIndex,
+            effectiveRange: nil
+        )
+        return lineRect.minY + textView.textContainerOrigin.y
     }
 
     override func draw(_ dirtyRect: NSRect) {

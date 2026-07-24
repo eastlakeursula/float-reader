@@ -46,7 +46,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.applicationIconImage = makeApplicationIcon()
 
         state = AppState()
         readerPanelController = ReaderPanelController(state: state)
@@ -361,42 +360,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    private func makeApplicationIcon() -> NSImage {
-        let size = NSSize(width: 512, height: 512)
-        return NSImage(size: size, flipped: false) { rect in
-            let insetRect = rect.insetBy(dx: 34, dy: 34)
-            let path = NSBezierPath(roundedRect: insetRect, xRadius: 104, yRadius: 104)
-            NSColor.controlAccentColor.setFill()
-            path.fill()
-
-            let symbolConfiguration = NSImage.SymbolConfiguration(
-                pointSize: 230,
-                weight: .medium
-            ).applying(
-                NSImage.SymbolConfiguration(paletteColors: [.white])
-            )
-
-            guard let symbol = NSImage(
-                systemSymbolName: "book.pages.fill",
-                accessibilityDescription: "FloatReader"
-            )?.withSymbolConfiguration(symbolConfiguration) else { return true }
-
-            let symbolSize = symbol.size
-            let symbolRect = NSRect(
-                x: rect.midX - symbolSize.width / 2,
-                y: rect.midY - symbolSize.height / 2,
-                width: symbolSize.width,
-                height: symbolSize.height
-            )
-            symbol.draw(
-                in: symbolRect,
-                from: .zero,
-                operation: .sourceOver,
-                fraction: 1,
-                respectFlipped: true,
-                hints: nil
-            )
-            return true
-        }
-    }
 }

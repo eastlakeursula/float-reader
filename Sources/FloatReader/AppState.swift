@@ -13,6 +13,20 @@ struct ReaderPageCommand: Equatable {
     let direction: ReaderPageDirection
 }
 
+struct ReaderJumpCommand: Equatable {
+    let id = UUID()
+    let characterOffset: Int
+    let fallbackProgress: Double
+}
+
+struct ReaderBookmark: Identifiable, Codable, Equatable {
+    let id: UUID
+    let characterOffset: Int
+    let progress: Double
+    let excerpt: String
+    let createdAt: Date
+}
+
 @MainActor
 final class AppState: ObservableObject {
     private static let publicBundleIdentifier = "io.github.eastlakeursula.floatreader"
@@ -34,6 +48,7 @@ final class AppState: ObservableObject {
     private var progressSaveWorkItem: DispatchWorkItem?
     private var toastWorkItem: DispatchWorkItem?
     private var activeBookLoadID: UUID?
+    private var isPreparingBookState = false
 
     weak var panelController: ReaderPanelController?
     var showSettingsHandler: (() -> Void)?
@@ -41,13 +56,22 @@ final class AppState: ObservableObject {
     @Published private(set) var currentBook: BookDocument?
     @Published var currentProgress: Double = 0 {
         didSet {
+            guard !isPreparingBookState else { return }
             scheduleProgressSave()
         }
     }
+    @Published var currentCharacterOffset: Int = 0 {
+        didSet {
+            guard !isPreparingBookState else { return }
+            scheduleProgressSave()
+        }
+    }
+    @Published private(set) var bookmarks: [ReaderBookmark] = []
     @Published private(set) var isLoading = false
     @Published var errorMessage: String?
     @Published private(set) var toastMessage: String?
     @Published var pageCommand: ReaderPageCommand?
+    @Published var jumpCommand: ReaderJumpCommand?
     @Published private(set) var rescueHotKeyAvailable = true
     /// Deliberately never persisted. A cold launch always exposes the controls.
     @Published private(set) var isChromeHidden = false {
@@ -164,6 +188,14 @@ final class AppState: ObservableObject {
         currentBook?.format.uppercased() ?? ""
     }
 
+    var bookSections: [BookSection] {
+        currentBook?.sections ?? []
+    }
+
+    var isCurrentPositionBookmarked: Bool {
+        bookmarkNearCurrentPosition() != nil
+    }
+
     func openBookPanel() {
         setClickThrough(false)
 
@@ -194,6 +226,7 @@ final class AppState: ObservableObject {
             return
         }
 
+        flushProgress()
         setClickThrough(false)
         panelController?.showReader(makeKey: true)
         isLoading = true
@@ -209,9 +242,26 @@ final class AppState: ObservableObject {
 
                 guard activeBookLoadID == loadID else { return }
 
+                // The previous book remains interactive while the new document
+                // loads, so capture its latest location immediately before the
+                // successful switch as well.
+                flushProgress()
+                let textLength = NSString(string: document.text).length
+                let savedPosition = savedPosition(for: url, textLength: textLength)
+                let savedBookmarks = savedBookmarks(for: url, textLength: textLength)
+
+                progressSaveWorkItem?.cancel()
+                isPreparingBookState = true
+                currentProgress = savedPosition.progress
+                currentCharacterOffset = savedPosition.characterOffset
+                bookmarks = savedBookmarks
                 currentBook = document
                 defaults.set(url.path, forKey: DefaultsKey.lastBookPath)
-                currentProgress = savedProgress(for: url)
+                jumpCommand = ReaderJumpCommand(
+                    characterOffset: savedPosition.characterOffset,
+                    fallbackProgress: savedPosition.progress
+                )
+                isPreparingBookState = false
                 showToast("已打开《\(document.title)》")
             } catch {
                 guard activeBookLoadID == loadID else { return }
@@ -238,6 +288,84 @@ final class AppState: ObservableObject {
 
     func nextPage() {
         pageCommand = ReaderPageCommand(direction: .next)
+    }
+
+    func toggleBookmarkAtCurrentPosition() {
+        guard let book = currentBook else {
+            showToast("请先打开一本书")
+            return
+        }
+
+        if let existingBookmark = bookmarkNearCurrentPosition() {
+            bookmarks.removeAll { $0.id == existingBookmark.id }
+            saveBookmarks(for: book.sourceURL)
+            showToast("已取消当前位置的书签")
+            return
+        }
+
+        let textLength = NSString(string: book.text).length
+        let clampedOffset = min(max(currentCharacterOffset, 0), textLength)
+        let bookmark = ReaderBookmark(
+            id: UUID(),
+            characterOffset: clampedOffset,
+            progress: min(max(currentProgress, 0), 1),
+            excerpt: bookmarkExcerpt(in: book.text, near: clampedOffset),
+            createdAt: Date()
+        )
+        bookmarks.append(bookmark)
+        bookmarks.sort {
+            if $0.characterOffset == $1.characterOffset {
+                return $0.createdAt < $1.createdAt
+            }
+            return $0.characterOffset < $1.characterOffset
+        }
+        saveBookmarks(for: book.sourceURL)
+        showToast("已添加书签")
+    }
+
+    func removeBookmark(_ bookmark: ReaderBookmark) {
+        guard let book = currentBook else {
+            showToast("请先打开一本书")
+            return
+        }
+        guard bookmarks.contains(where: { $0.id == bookmark.id }) else {
+            showToast("这个书签已不存在")
+            return
+        }
+
+        bookmarks.removeAll { $0.id == bookmark.id }
+        saveBookmarks(for: book.sourceURL)
+        showToast("书签已删除")
+    }
+
+    func jumpToSection(_ section: BookSection) {
+        guard let book = currentBook else {
+            showToast("请先打开一本书")
+            return
+        }
+
+        let textLength = NSString(string: book.text).length
+        let characterOffset = min(max(section.characterOffset, 0), textLength)
+        let fallbackProgress = progress(for: characterOffset, textLength: textLength)
+        updatePositionAndJump(
+            characterOffset: characterOffset,
+            fallbackProgress: fallbackProgress
+        )
+        showToast("已跳转到「\(section.title)」")
+    }
+
+    func jumpToBookmark(_ bookmark: ReaderBookmark) {
+        guard let book = currentBook else {
+            showToast("请先打开一本书")
+            return
+        }
+
+        let textLength = NSString(string: book.text).length
+        updatePositionAndJump(
+            characterOffset: min(max(bookmark.characterOffset, 0), textLength),
+            fallbackProgress: min(max(bookmark.progress, 0), 1)
+        )
+        showToast("已跳转到书签")
     }
 
     func toggleClickThrough() {
@@ -350,16 +478,75 @@ final class AppState: ObservableObject {
     }
 
     private func progressKey(for url: URL) -> String {
-        let encoded = Data(url.standardizedFileURL.path.utf8).base64EncodedString()
-        return "progress.\(encoded)"
+        "progress.\(bookIdentifier(for: url))"
     }
 
-    private func savedProgress(for url: URL) -> Double {
-        guard defaults.object(forKey: progressKey(for: url)) != nil else { return 0 }
-        return min(max(defaults.double(forKey: progressKey(for: url)), 0), 1)
+    private func positionKey(for url: URL) -> String {
+        "position.\(bookIdentifier(for: url))"
+    }
+
+    private func bookmarksKey(for url: URL) -> String {
+        "bookmarks.\(bookIdentifier(for: url))"
+    }
+
+    private func bookIdentifier(for url: URL) -> String {
+        Data(url.standardizedFileURL.path.utf8).base64EncodedString()
+    }
+
+    private struct SavedReaderPosition: Codable {
+        let progress: Double
+        let characterOffset: Int
+    }
+
+    private func savedPosition(for url: URL, textLength: Int) -> SavedReaderPosition {
+        if
+            let data = defaults.data(forKey: positionKey(for: url)),
+            let saved = try? JSONDecoder().decode(SavedReaderPosition.self, from: data)
+        {
+            return SavedReaderPosition(
+                progress: min(max(saved.progress, 0), 1),
+                characterOffset: min(max(saved.characterOffset, 0), textLength)
+            )
+        }
+
+        // Versions before structured positions stored only the normalized scroll
+        // progress. Keep the character offset at zero so the reader can use the
+        // more accurate legacy scroll fallback on its first restored session.
+        let legacyProgress: Double
+        if defaults.object(forKey: progressKey(for: url)) == nil {
+            legacyProgress = 0
+        } else {
+            legacyProgress = min(max(defaults.double(forKey: progressKey(for: url)), 0), 1)
+        }
+        return SavedReaderPosition(progress: legacyProgress, characterOffset: 0)
+    }
+
+    private func savedBookmarks(for url: URL, textLength: Int) -> [ReaderBookmark] {
+        guard
+            let data = defaults.data(forKey: bookmarksKey(for: url)),
+            let decoded = try? JSONDecoder().decode([ReaderBookmark].self, from: data)
+        else { return [] }
+
+        return decoded
+            .map { bookmark in
+                ReaderBookmark(
+                    id: bookmark.id,
+                    characterOffset: min(max(bookmark.characterOffset, 0), textLength),
+                    progress: min(max(bookmark.progress, 0), 1),
+                    excerpt: bookmark.excerpt,
+                    createdAt: bookmark.createdAt
+                )
+            }
+            .sorted {
+                if $0.characterOffset == $1.characterOffset {
+                    return $0.createdAt < $1.createdAt
+                }
+                return $0.characterOffset < $1.characterOffset
+            }
     }
 
     private func scheduleProgressSave() {
+        guard currentBook != nil else { return }
         progressSaveWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             self?.saveProgressNow()
@@ -369,7 +556,70 @@ final class AppState: ObservableObject {
     }
 
     private func saveProgressNow() {
-        guard let url = currentBook?.sourceURL else { return }
-        defaults.set(min(max(currentProgress, 0), 1), forKey: progressKey(for: url))
+        guard let book = currentBook else { return }
+
+        let progress = min(max(currentProgress, 0), 1)
+        let textLength = NSString(string: book.text).length
+        let characterOffset = min(max(currentCharacterOffset, 0), textLength)
+        let position = SavedReaderPosition(
+            progress: progress,
+            characterOffset: characterOffset
+        )
+
+        if let data = try? JSONEncoder().encode(position) {
+            defaults.set(data, forKey: positionKey(for: book.sourceURL))
+        }
+        // Continue writing the old value so downgrades remain usable.
+        defaults.set(progress, forKey: progressKey(for: book.sourceURL))
+    }
+
+    private func saveBookmarks(for url: URL) {
+        guard let data = try? JSONEncoder().encode(bookmarks) else { return }
+        defaults.set(data, forKey: bookmarksKey(for: url))
+    }
+
+    private func bookmarkNearCurrentPosition() -> ReaderBookmark? {
+        return bookmarks.first { bookmark in
+            // Progress changes when the window width, font, or line spacing
+            // changes. Character offsets are layout-independent, so only they
+            // are safe for deciding whether the current location is already
+            // bookmarked.
+            abs(bookmark.characterOffset - currentCharacterOffset) <= 12
+        }
+    }
+
+    private func bookmarkExcerpt(in text: String, near characterOffset: Int) -> String {
+        let source = NSString(string: text)
+        guard source.length > 0 else { return "书签" }
+
+        let clampedOffset = min(max(characterOffset, 0), source.length)
+        let start = min(clampedOffset, max(source.length - 80, 0))
+        let length = min(80, source.length - start)
+        let rawExcerpt = source.substring(with: NSRange(location: start, length: length))
+        let normalized = rawExcerpt
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        guard !normalized.isEmpty else { return "书签" }
+        let excerpt = String(normalized.prefix(60))
+        return normalized.count > 60 ? "\(excerpt)…" : excerpt
+    }
+
+    private func progress(for characterOffset: Int, textLength: Int) -> Double {
+        guard textLength > 0 else { return 0 }
+        return min(max(Double(characterOffset) / Double(textLength), 0), 1)
+    }
+
+    private func updatePositionAndJump(
+        characterOffset: Int,
+        fallbackProgress: Double
+    ) {
+        currentCharacterOffset = characterOffset
+        currentProgress = fallbackProgress
+        jumpCommand = ReaderJumpCommand(
+            characterOffset: characterOffset,
+            fallbackProgress: fallbackProgress
+        )
     }
 }

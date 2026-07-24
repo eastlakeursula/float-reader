@@ -10,4 +10,4 @@ FloatReader 是一款原生 macOS 悬浮阅读器。你可以把背景调成柔�
 
 如果开启了鼠标穿透，按 Option + Command + R 可以随时恢复操作。书籍解析和阅读进度都只留在这台 Mac 上。
 
-—— FloatReader 0.2.3
+—— FloatReader 0.3.0

@@ -4,11 +4,18 @@ import PDFKit
 import UniformTypeIdentifiers
 import ZIPFoundation
 
+struct BookSection: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+    let characterOffset: Int
+}
+
 struct BookDocument: Sendable {
     let title: String
     let text: String
     let sourceURL: URL
     let format: String
+    let sections: [BookSection]
 }
 
 enum BookLoaderError: LocalizedError {
@@ -54,6 +61,7 @@ enum BookLoader {
     private static let maximumChapterBytes = 32 * 1_024 * 1_024
     private static let maximumEPUBContentBytes = 128 * 1_024 * 1_024
     private static let maximumResultBytes = 96 * 1_024 * 1_024
+    private static let maximumSectionCount = 4_096
 
     private static let gb18030Encoding = String.Encoding(
         rawValue: CFStringConvertEncodingToNSStringEncoding(
@@ -115,26 +123,41 @@ enum BookLoader {
         let decoded = try decodeText(data)
         let text = normalizeTextDocument(decoded)
         guard !text.isEmpty else { throw BookLoaderError.emptyDocument }
+        let sections = textSections(in: text, format: format)
 
         return BookDocument(
             title: displayTitle(for: url),
             text: text,
             sourceURL: url,
-            format: format
+            format: format,
+            sections: sections
         )
     }
 
     private static func loadHTMLDocument(at url: URL) throws -> BookDocument {
         let data = try readFile(at: url)
         let decoded = try decodeText(data)
-        let text = HTMLTextExtractor.extract(from: decoded)
+        let extraction = HTMLTextExtractor.extractWithHeadings(from: decoded)
+        let text = extraction.text
         guard !text.isEmpty else { throw BookLoaderError.emptyDocument }
+        guard text.utf8.count <= maximumResultBytes else {
+            throw BookLoaderError.fileTooLarge
+        }
+
+        var sections = sections(
+            matchingHeadingTitles: extraction.headingTitles,
+            in: text
+        )
+        if sections.isEmpty {
+            sections = textSections(in: text, format: "html")
+        }
 
         return BookDocument(
             title: displayTitle(for: url),
             text: text,
             sourceURL: url,
-            format: "html"
+            format: "html",
+            sections: sections
         )
     }
 
@@ -197,8 +220,10 @@ enum BookLoader {
         }
 
         var result = ""
+        var sectionCandidates: [(title: String, characterOffset: Int)] = []
         var expandedByteCount = 0
         var seenPaths = Set<String>()
+        var readableChapterNumber = 0
 
         for item in orderedItems where item.isHTML {
             guard
@@ -229,13 +254,26 @@ enum BookLoader {
             expandedByteCount += chapterData.count
 
             guard let decoded = try? decodeText(chapterData) else { continue }
-            let chapterText = HTMLTextExtractor.extract(from: decoded)
+            let extraction = HTMLTextExtractor.extractWithHeadings(from: decoded)
+            let chapterText = extraction.text
             guard !chapterText.isEmpty else { continue }
 
             if !result.isEmpty {
                 result.append("\n\n")
             }
+            let chapterOffset = (result as NSString).length
+            readableChapterNumber += 1
             result.append(chapterText)
+            sectionCandidates.append(
+                (
+                    title: epubChapterTitle(
+                        headingTitles: extraction.headingTitles,
+                        chapterText: chapterText,
+                        chapterNumber: readableChapterNumber
+                    ),
+                    characterOffset: chapterOffset
+                )
+            )
 
             guard result.utf8.count <= maximumResultBytes else {
                 throw BookLoaderError.fileTooLarge
@@ -251,7 +289,8 @@ enum BookLoader {
             title: displayTitle(for: url, preferred: packageDelegate.title),
             text: result,
             sourceURL: url,
-            format: "epub"
+            format: "epub",
+            sections: makeSections(from: sectionCandidates, in: result)
         )
     }
 
@@ -262,14 +301,25 @@ enum BookLoader {
         guard !document.isLocked else { throw BookLoaderError.protectedPDF }
 
         var text = ""
+        var sectionCandidates: [(title: String, characterOffset: Int)] = []
         for pageIndex in 0..<document.pageCount {
             guard let pageText = document.page(at: pageIndex)?.string, !pageText.isEmpty else {
                 continue
             }
+            let normalizedPageText = normalizeTextDocument(pageText)
+            guard !normalizedPageText.isEmpty else { continue }
+
             if !text.isEmpty {
                 text.append("\n\n")
             }
-            text.append(pageText)
+            let pageOffset = (text as NSString).length
+            text.append(normalizedPageText)
+            sectionCandidates.append(
+                (
+                    title: "第 \(pageIndex + 1) 页",
+                    characterOffset: pageOffset
+                )
+            )
 
             guard text.utf8.count <= maximumResultBytes else {
                 throw BookLoaderError.fileTooLarge
@@ -286,8 +336,299 @@ enum BookLoader {
             title: displayTitle(for: url, preferred: metadataTitle),
             text: text,
             sourceURL: url,
-            format: "pdf"
+            format: "pdf",
+            sections: makeSections(from: sectionCandidates, in: text)
         )
+    }
+
+    private static func textSections(in text: String, format: String) -> [BookSection] {
+        let nsText = text as NSString
+        var candidates: [(title: String, characterOffset: Int)] = []
+        var cursor = 0
+        var previousLineWasBlank = true
+
+        while cursor < nsText.length, candidates.count < maximumSectionCount {
+            var lineStart = 0
+            var lineEnd = 0
+            var contentsEnd = 0
+            nsText.getLineStart(
+                &lineStart,
+                end: &lineEnd,
+                contentsEnd: &contentsEnd,
+                for: NSRange(location: cursor, length: 0)
+            )
+
+            let rawLine = nsText.substring(
+                with: NSRange(location: lineStart, length: contentsEnd - lineStart)
+            )
+            let trimmedLine = rawLine.trimmingCharacters(in: .whitespaces)
+            let currentLineIsBlank = trimmedLine.isEmpty
+            let nextLineIsBlank = lineEnd >= nsText.length
+                || isBlankLine(in: nsText, startingAt: lineEnd)
+
+            let title: String?
+            if format == "md" {
+                title = markdownHeadingTitle(from: trimmedLine)
+            } else if isExplicitBookHeading(trimmedLine)
+                || (
+                    previousLineWasBlank
+                        && nextLineIsBlank
+                        && isPlausibleStandaloneTitle(trimmedLine)
+                )
+            {
+                title = trimmedLine
+            } else {
+                title = nil
+            }
+
+            if let title {
+                candidates.append((title: title, characterOffset: lineStart))
+            }
+
+            previousLineWasBlank = currentLineIsBlank
+            cursor = max(lineEnd, cursor + 1)
+        }
+
+        return makeSections(from: candidates, in: text)
+    }
+
+    private static func markdownHeadingTitle(from line: String) -> String? {
+        guard line.first == "#" else { return nil }
+
+        var level = 0
+        var index = line.startIndex
+        while index < line.endIndex, line[index] == "#", level < 7 {
+            level += 1
+            index = line.index(after: index)
+        }
+        guard (1...6).contains(level) else { return nil }
+        if index < line.endIndex, !line[index].isWhitespace {
+            return nil
+        }
+
+        var title = line[index...].trimmingCharacters(in: .whitespaces)
+        while title.last == "#" {
+            title.removeLast()
+            title = title.trimmingCharacters(in: .whitespaces)
+        }
+        return title.isEmpty ? nil : title
+    }
+
+    private static func isExplicitBookHeading(_ line: String) -> Bool {
+        guard !line.isEmpty, (line as NSString).length <= 96 else { return false }
+
+        if ["序", "序章", "序言", "前言", "楔子", "引子", "后记", "尾声", "终章"]
+            .contains(line)
+        {
+            return true
+        }
+
+        let chinesePattern =
+            #"^第\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\s*[章节卷部篇回集节](?:\s*[-—:：.]?\s*[^。！？!?]{0,60})?$"#
+        if line.range(
+            of: chinesePattern,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil {
+            return true
+        }
+
+        let englishPattern =
+            #"^(chapter|part|book|volume)\s+(?:[0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)(?:\s*[-—:：.]?\s*.{0,60})?$"#
+        return line.range(
+            of: englishPattern,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    private static func isPlausibleStandaloneTitle(_ line: String) -> Bool {
+        let length = (line as NSString).length
+        guard (1...32).contains(length) else { return false }
+        guard !line.hasPrefix("#"), !line.hasPrefix("•"), !line.hasPrefix("- ") else {
+            return false
+        }
+
+        let sentencePunctuation = CharacterSet(charactersIn: "。！？!?；;，,")
+        guard line.rangeOfCharacter(from: sentencePunctuation) == nil else {
+            return false
+        }
+        guard line.unicodeScalars.contains(where: {
+            CharacterSet.letters.union(.decimalDigits).contains($0)
+        }) else {
+            return false
+        }
+
+        let words = line.split(whereSeparator: \.isWhitespace)
+        return words.count <= 10
+    }
+
+    private static func isBlankLine(in text: NSString, startingAt location: Int) -> Bool {
+        guard location < text.length else { return true }
+
+        var lineStart = 0
+        var lineEnd = 0
+        var contentsEnd = 0
+        text.getLineStart(
+            &lineStart,
+            end: &lineEnd,
+            contentsEnd: &contentsEnd,
+            for: NSRange(location: location, length: 0)
+        )
+        let line = text.substring(
+            with: NSRange(location: lineStart, length: contentsEnd - lineStart)
+        )
+        return line.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private static func epubChapterTitle(
+        headingTitles: [String],
+        chapterText: String,
+        chapterNumber: Int
+    ) -> String {
+        for heading in headingTitles {
+            let title = normalizedSectionTitle(heading)
+            if !title.isEmpty {
+                return title
+            }
+        }
+
+        let nsText = chapterText as NSString
+        var cursor = 0
+        while cursor < nsText.length {
+            var lineStart = 0
+            var lineEnd = 0
+            var contentsEnd = 0
+            nsText.getLineStart(
+                &lineStart,
+                end: &lineEnd,
+                contentsEnd: &contentsEnd,
+                for: NSRange(location: cursor, length: 0)
+            )
+            let line = nsText.substring(
+                with: NSRange(location: lineStart, length: contentsEnd - lineStart)
+            )
+            let title = normalizedSectionTitle(line)
+            if !title.isEmpty, (title as NSString).length <= 96 {
+                return title
+            }
+            cursor = max(lineEnd, cursor + 1)
+        }
+
+        return "第 \(chapterNumber) 章"
+    }
+
+    private static func sections(
+        matchingHeadingTitles headingTitles: [String],
+        in text: String
+    ) -> [BookSection] {
+        let nsText = text as NSString
+        var searchStart = 0
+        var candidates: [(title: String, characterOffset: Int)] = []
+
+        for rawTitle in headingTitles.prefix(maximumSectionCount) {
+            let title = normalizedSectionTitle(rawTitle)
+            guard !title.isEmpty, searchStart < nsText.length else { continue }
+
+            guard let match = lineRange(
+                matching: title,
+                in: nsText,
+                startingAt: searchStart
+            ) else { continue }
+
+            candidates.append((title: title, characterOffset: match.location))
+            searchStart = match.location + max(match.length, 1)
+        }
+
+        if candidates.isEmpty {
+            return []
+        }
+        return makeSections(from: candidates, in: text)
+    }
+
+    private static func lineRange(
+        matching title: String,
+        in text: NSString,
+        startingAt start: Int
+    ) -> NSRange? {
+        var cursor = min(max(start, 0), text.length)
+        while cursor < text.length {
+            var lineStart = 0
+            var lineEnd = 0
+            var contentsEnd = 0
+            text.getLineStart(
+                &lineStart,
+                end: &lineEnd,
+                contentsEnd: &contentsEnd,
+                for: NSRange(location: cursor, length: 0)
+            )
+
+            let lineRange = NSRange(
+                location: lineStart,
+                length: contentsEnd - lineStart
+            )
+            let line = text.substring(with: lineRange)
+                .trimmingCharacters(in: .whitespaces)
+            if line == title {
+                let leadingWhitespace = (text.substring(with: lineRange) as NSString)
+                    .rangeOfCharacter(from: CharacterSet.whitespaces.inverted)
+                    .location
+                return NSRange(
+                    location: lineStart + (leadingWhitespace == NSNotFound ? 0 : leadingWhitespace),
+                    length: (title as NSString).length
+                )
+            }
+
+            cursor = max(lineEnd, cursor + 1)
+        }
+        return nil
+    }
+
+    private static func makeSections(
+        from candidates: [(title: String, characterOffset: Int)],
+        in text: String
+    ) -> [BookSection] {
+        let textLength = (text as NSString).length
+        var seenOffsets = Set<Int>()
+        var result: [BookSection] = []
+        result.reserveCapacity(min(candidates.count, maximumSectionCount))
+
+        for candidate in candidates.prefix(maximumSectionCount) {
+            guard
+                candidate.characterOffset >= 0,
+                candidate.characterOffset < textLength,
+                seenOffsets.insert(candidate.characterOffset).inserted
+            else { continue }
+
+            let title = normalizedSectionTitle(candidate.title)
+            guard !title.isEmpty else { continue }
+            result.append(
+                BookSection(
+                    id: "section-\(result.count)-\(candidate.characterOffset)",
+                    title: title,
+                    characterOffset: candidate.characterOffset
+                )
+            )
+        }
+
+        if result.isEmpty {
+            return [
+                BookSection(
+                    id: "section-0-0",
+                    title: "开始阅读",
+                    characterOffset: 0
+                ),
+            ]
+        }
+        return result
+    }
+
+    private static func normalizedSectionTitle(_ rawTitle: String) -> String {
+        let title = collapseWhitespace(
+            rawTitle
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+        )
+        return String(title.prefix(80))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func validateSourceSize(at url: URL) throws {
@@ -681,6 +1022,10 @@ private enum HTMLTextExtractor {
         "head", "script", "style", "noscript", "svg", "math", "template",
     ]
 
+    private static let headingElements: Set<String> = [
+        "h1", "h2", "h3", "h4", "h5", "h6",
+    ]
+
     private static let blockElements: Set<String> = [
         "address", "article", "aside", "blockquote", "body", "dd", "div", "dl", "dt",
         "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4",
@@ -697,6 +1042,13 @@ private enum HTMLTextExtractor {
     ]
 
     static func extract(from html: String) -> String {
+        extractWithHeadings(from: html).text
+    }
+
+    static func extractWithHeadings(from html: String) -> (
+        text: String,
+        headingTitles: [String]
+    ) {
         let bytes = Array(html.utf8)
         var result = ""
         result.reserveCapacity(min(bytes.count, 1_048_576))
@@ -704,6 +1056,9 @@ private enum HTMLTextExtractor {
         var index = 0
         var ignoredElement: String?
         var ignoredDepth = 0
+        var activeHeadingName: String?
+        var headingBuffer = ""
+        var headingTitles: [String] = []
 
         while index < bytes.count {
             guard bytes[index] == 0x3C else { // "<"
@@ -713,7 +1068,13 @@ private enum HTMLTextExtractor {
                 }
                 if ignoredElement == nil {
                     let chunk = String(decoding: bytes[textStart..<index], as: UTF8.self)
-                    result.append(decodeEntities(in: chunk))
+                    let decodedChunk = decodeEntities(in: chunk)
+                    result.append(decodedChunk)
+                    if activeHeadingName != nil, headingBuffer.count < 1_024 {
+                        headingBuffer.append(
+                            contentsOf: decodedChunk.prefix(1_024 - headingBuffer.count)
+                        )
+                    }
                 }
                 continue
             }
@@ -767,6 +1128,20 @@ private enum HTMLTextExtractor {
                 continue
             }
 
+            if headingElements.contains(tag.name) {
+                if tag.isClosing, activeHeadingName == tag.name {
+                    let title = BookLoader.normalizeProse(headingBuffer)
+                    if !title.isEmpty, headingTitles.count < 4_096 {
+                        headingTitles.append(title)
+                    }
+                    activeHeadingName = nil
+                    headingBuffer = ""
+                } else if !tag.isClosing, !tag.isSelfClosing, activeHeadingName == nil {
+                    activeHeadingName = tag.name
+                    headingBuffer = ""
+                }
+            }
+
             if ignoredElements.contains(tag.name), !tag.isClosing, !tag.isSelfClosing {
                 ignoredElement = tag.name
                 ignoredDepth = 1
@@ -775,6 +1150,9 @@ private enum HTMLTextExtractor {
 
             if tag.name == "br" || tag.name == "hr" {
                 result.append("\n")
+                if activeHeadingName != nil, !headingBuffer.hasSuffix(" ") {
+                    headingBuffer.append(" ")
+                }
             } else if tag.name == "li", !tag.isClosing {
                 result.append("\n• ")
             } else if tag.name == "td" || tag.name == "th" {
@@ -784,7 +1162,14 @@ private enum HTMLTextExtractor {
             }
         }
 
-        return BookLoader.normalizeProse(result)
+        if activeHeadingName != nil {
+            let title = BookLoader.normalizeProse(headingBuffer)
+            if !title.isEmpty, headingTitles.count < 4_096 {
+                headingTitles.append(title)
+            }
+        }
+
+        return (BookLoader.normalizeProse(result), headingTitles)
     }
 
     private static func indexAfterComment(in bytes: [UInt8], startingAt start: Int) -> Int {

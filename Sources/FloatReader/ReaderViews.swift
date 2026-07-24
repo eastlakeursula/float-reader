@@ -6,6 +6,8 @@ struct ReaderRootView: View {
     @ObservedObject var state: AppState
 
     @State private var isDropTargeted = false
+    @State private var isNavigatorPresented = false
+    @State private var navigatorTab: ReaderNavigatorTab = .contents
 
     var body: some View {
         ZStack {
@@ -24,13 +26,37 @@ struct ReaderRootView: View {
                         ReaderTextView(
                             text: state.bookText,
                             progress: $state.currentProgress,
+                            characterOffset: $state.currentCharacterOffset,
                             fontSize: state.fontSize,
                             lineSpacing: state.lineSpacing,
                             horizontalPadding: state.horizontalPadding,
-                            pageCommand: state.pageCommand
+                            pageCommand: state.pageCommand,
+                            jumpCommand: state.jumpCommand
                         )
                         .accessibilityLabel("《\(state.bookTitle)》正文")
                         .contextMenu {
+                            Button {
+                                if state.isChromeHidden {
+                                    state.showReaderChrome()
+                                }
+                                DispatchQueue.main.async {
+                                    isNavigatorPresented = true
+                                }
+                            } label: {
+                                Label("目录与书签", systemImage: "list.bullet.rectangle")
+                            }
+
+                            Button(action: state.toggleBookmarkAtCurrentPosition) {
+                                Label(
+                                    state.isCurrentPositionBookmarked ? "取消当前书签" : "添加当前书签",
+                                    systemImage: state.isCurrentPositionBookmarked
+                                        ? "bookmark.slash"
+                                        : "bookmark"
+                                )
+                            }
+
+                            Divider()
+
                             Button(
                                 state.isChromeHidden ? "显示阅读控件" : "进入纯阅读模式",
                                 action: state.toggleReaderChrome
@@ -110,6 +136,14 @@ struct ReaderRootView: View {
     }
 
     private var readerToolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            regularReaderToolbar
+            compactReaderToolbar
+        }
+        .background(Color(nsColor: .controlBackgroundColor).opacity(chromeSurfaceOpacity))
+    }
+
+    private var regularReaderToolbar: some View {
         HStack(spacing: 10) {
             // Keep native traffic-light controls inside the same titlebar area.
             Color.clear
@@ -142,6 +176,9 @@ struct ReaderRootView: View {
                 Label("打开", systemImage: "folder")
             }
             .help("打开本地书籍")
+
+            navigatorButton
+            bookmarkButton
 
             Button(action: state.showSettings) {
                 Label("设置", systemImage: "slider.horizontal.3")
@@ -178,7 +215,87 @@ struct ReaderRootView: View {
         .controlSize(.small)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(chromeSurfaceOpacity))
+    }
+
+    private var compactReaderToolbar: some View {
+        HStack(spacing: 4) {
+            // Preserve enough room for the native traffic lights while keeping
+            // the two reading-navigation actions available at the minimum width.
+            Color.clear
+                .frame(width: 70, height: 1)
+
+            navigatorButton
+            bookmarkButton
+
+            Spacer(minLength: 0)
+
+            Menu {
+                Button(action: state.openBookPanel) {
+                    Label("打开书籍…", systemImage: "folder")
+                }
+
+                Button(action: state.showSettings) {
+                    Label("设置…", systemImage: "slider.horizontal.3")
+                }
+
+                Divider()
+
+                Button(action: state.toggleReaderChrome) {
+                    Label("进入纯阅读模式", systemImage: "rectangle.compress.vertical")
+                }
+                .disabled(state.currentBook == nil)
+
+                Button(action: state.toggleClickThrough) {
+                    Label(
+                        state.clickThrough ? "关闭鼠标穿透" : "开启鼠标穿透",
+                        systemImage: state.clickThrough ? "cursorarrow.rays" : "cursorarrow.slash"
+                    )
+                }
+                .disabled(!state.rescueHotKeyAvailable)
+
+                Button(action: state.hideReader) {
+                    Label("隐藏阅读器", systemImage: "eye.slash")
+                }
+            } label: {
+                Label("更多", systemImage: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .help("更多阅读器操作")
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 8)
+    }
+
+    private var navigatorButton: some View {
+        Button {
+            isNavigatorPresented.toggle()
+        } label: {
+            Label("目录与书签", systemImage: "list.bullet.rectangle")
+        }
+        .disabled(state.currentBook == nil)
+        .help("查看目录与书签")
+        .popover(isPresented: $isNavigatorPresented, arrowEdge: .top) {
+            ReaderNavigatorPopover(
+                state: state,
+                selectedTab: $navigatorTab,
+                isPresented: $isNavigatorPresented
+            )
+        }
+    }
+
+    private var bookmarkButton: some View {
+        Button(action: state.toggleBookmarkAtCurrentPosition) {
+            Label(
+                state.isCurrentPositionBookmarked ? "取消当前书签" : "添加当前书签",
+                systemImage: state.isCurrentPositionBookmarked ? "bookmark.fill" : "bookmark"
+            )
+        }
+        .disabled(state.currentBook == nil)
+        .tint(state.isCurrentPositionBookmarked ? .accentColor : nil)
+        .help(state.isCurrentPositionBookmarked ? "取消当前位置书签" : "为当前位置添加书签")
     }
 
     private var welcomeView: some View {
@@ -234,20 +351,19 @@ struct ReaderRootView: View {
     }
 
     private var readerFooter: some View {
-        HStack(spacing: 10) {
-            Button(action: state.previousPage) {
-                Image(systemName: "chevron.up")
-                    .frame(width: 16, height: 16)
-            }
-            .help("上一页")
-            .disabled(state.currentBook == nil)
+        ViewThatFits(in: .horizontal) {
+            regularReaderFooter
+            compactReaderFooter
+        }
+        .buttonStyle(.borderless)
+        .frame(height: 40)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(chromeSurfaceOpacity * 0.78))
+    }
 
-            Button(action: state.nextPage) {
-                Image(systemName: "chevron.down")
-                    .frame(width: 16, height: 16)
-            }
-            .help("下一页")
-            .disabled(state.currentBook == nil)
+    private var regularReaderFooter: some View {
+        HStack(spacing: 10) {
+            previousPageButton
+            nextPageButton
 
             ProgressView(value: state.currentProgress, total: 1)
                 .progressViewStyle(.linear)
@@ -269,10 +385,44 @@ struct ReaderRootView: View {
             .font(.caption)
             .foregroundStyle(state.clickThrough ? Color.orange : Color.secondary)
         }
-        .buttonStyle(.borderless)
         .padding(.horizontal, 14)
-        .frame(height: 40)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(chromeSurfaceOpacity * 0.78))
+    }
+
+    private var compactReaderFooter: some View {
+        HStack(spacing: 7) {
+            previousPageButton
+            nextPageButton
+
+            ProgressView(value: state.currentProgress, total: 1)
+                .progressViewStyle(.linear)
+                .frame(minWidth: 42, maxWidth: 92)
+                .accessibilityLabel("阅读进度")
+                .accessibilityValue(progressLabel)
+
+            Text(progressLabel)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .trailing)
+        }
+        .padding(.horizontal, 8)
+    }
+
+    private var previousPageButton: some View {
+        Button(action: state.previousPage) {
+            Image(systemName: "chevron.up")
+                .frame(width: 16, height: 16)
+        }
+        .help("上一页")
+        .disabled(state.currentBook == nil)
+    }
+
+    private var nextPageButton: some View {
+        Button(action: state.nextPage) {
+            Image(systemName: "chevron.down")
+                .frame(width: 16, height: 16)
+        }
+        .help("下一页")
+        .disabled(state.currentBook == nil)
     }
 
     private var chromeSurfaceOpacity: Double {
@@ -359,6 +509,200 @@ struct ReaderRootView: View {
         }
 
         return true
+    }
+}
+
+private enum ReaderNavigatorTab: String, CaseIterable, Identifiable {
+    case contents = "目录"
+    case bookmarks = "书签"
+
+    var id: Self { self }
+}
+
+private struct ReaderNavigatorPopover: View {
+    @ObservedObject var state: AppState
+    @Binding var selectedTab: ReaderNavigatorTab
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(state.bookTitle)
+                    .font(.headline)
+                    .lineLimit(1)
+
+                Picker("阅读导航", selection: $selectedTab) {
+                    ForEach(ReaderNavigatorTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            .padding(14)
+
+            Divider()
+
+            switch selectedTab {
+            case .contents:
+                contentsView
+            case .bookmarks:
+                bookmarksView
+            }
+        }
+        .frame(width: 360, height: 430)
+    }
+
+    @ViewBuilder
+    private var contentsView: some View {
+        if state.bookSections.isEmpty {
+            navigatorEmptyState(
+                icon: "list.bullet.rectangle",
+                title: "没有可用目录",
+                message: "这本书没有识别到章节标题，仍可通过翻页继续阅读。"
+            )
+        } else {
+            let textLength = max(1, (state.bookText as NSString).length)
+            List(state.bookSections) { section in
+                Button {
+                    state.jumpToSection(section)
+                    isPresented = false
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "text.alignleft")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16)
+
+                        Text(section.title)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(
+                            progressLabel(
+                                for: section.characterOffset,
+                                textLength: textLength
+                            )
+                        )
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                    .padding(.vertical, 3)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("跳转到 \(section.title)")
+            }
+            .listStyle(.inset)
+        }
+    }
+
+    private var bookmarksView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button(action: state.toggleBookmarkAtCurrentPosition) {
+                    Label(
+                        state.isCurrentPositionBookmarked ? "取消当前位置书签" : "添加当前位置",
+                        systemImage: state.isCurrentPositionBookmarked
+                            ? "bookmark.slash"
+                            : "bookmark.badge.plus"
+                    )
+                }
+                .buttonStyle(.bordered)
+                .tint(state.isCurrentPositionBookmarked ? .orange : .accentColor)
+
+                Spacer()
+
+                Text(progressLabel(for: state.currentProgress))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .padding(12)
+
+            Divider()
+
+            if state.bookmarks.isEmpty {
+                navigatorEmptyState(
+                    icon: "bookmark",
+                    title: "还没有书签",
+                    message: "保存值得回看的位置，之后可以从这里直接跳转。"
+                )
+            } else {
+                List(state.bookmarks) { bookmark in
+                    HStack(spacing: 8) {
+                        Button {
+                            state.jumpToBookmark(bookmark)
+                            isPresented = false
+                        } label: {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: "bookmark.fill")
+                                    .foregroundStyle(.tint)
+                                    .frame(width: 16)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(bookmark.excerpt)
+                                        .lineLimit(2)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    HStack(spacing: 8) {
+                                        Text(progressLabel(for: bookmark.progress))
+                                            .monospacedDigit()
+                                        Text(bookmark.createdAt, format: .dateTime.month().day().hour().minute())
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .padding(.vertical, 3)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("跳转到书签位置")
+
+                        Button(role: .destructive) {
+                            state.removeBookmark(bookmark)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("删除书签")
+                        .accessibilityLabel("删除书签")
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+    }
+
+    private func navigatorEmptyState(
+        icon: String,
+        title: String,
+        message: String
+    ) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(.secondary)
+
+            Text(title)
+                .font(.headline)
+
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 250)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    private func progressLabel(for characterOffset: Int, textLength: Int) -> String {
+        let progress = min(max(Double(characterOffset) / Double(textLength), 0), 1)
+        return progressLabel(for: progress)
+    }
+
+    private func progressLabel(for progress: Double) -> String {
+        "\(Int((min(max(progress, 0), 1) * 100).rounded()))%"
     }
 }
 
